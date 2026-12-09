@@ -1,11 +1,11 @@
 // Trailerio Lite - Cloudflare Workers Edition
-// Cache API (sem KV), só IMDb e Rotten Tomatoes
+// KV storage, edge-deployed trailer resolver for Fusion
 
 const MANIFEST = {
   id: 'io.trailerio.lite',
   version: '1.2.1',
   name: 'Trailerio',
-  description: 'Trailer addon - Rotten Tomatoes, IMDb',
+  description: 'Trailer addon - Fandango, Apple TV, Rotten Tomatoes, MUBI, IMDb',
   logo: 'https://raw.githubusercontent.com/9mousaa/trailerio-lite/main/icon.png',
   resources: [
     {
@@ -35,6 +35,7 @@ const TIMEOUT_WIKIDATA = 3000;  // Wikidata pode ser lento consoante o edge
 const PROVIDER_OVERRIDES = {
   'tt0108052': { 'Rotten Tomatoes': null },          // Schindler's List - RT removido
   'tt0105695': { 'IMDb': 0 },                        // Unforgiven - IMDb em primeiro
+  'tt14205554': { 'MUBI': 10 },                      // Kpop Demon Hunters - MUBI em primeiro
   'tt0167260':  { 'Rotten Tomatoes': null },         // O Regresso do Rei - RT removido
 };
 
@@ -540,11 +541,16 @@ async function resolveTrailers(imdbId, type, env, ctx, fresh = false) {
     }
   })();
 
-  // Só IMDb e Rotten Tomatoes, em paralelo
-  const [imdbResult, rtResult, metaResult] =
+  // Todas as fontes correm em paralelo
+  // Apple TV PT e US em paralelo; US suprimido na lista final se PT tiver resultado
+  const [imdbResult, appleTvPTResult, appleTvUSResult, rtResult, fandangoResult, mubiResult, metaResult] =
     await Promise.all([
       resolveIMDb(imdbId),
+      resolveAppleTV(imdbId, wikidataReady.promise, 'pt'),
+      resolveAppleTV(imdbId, wikidataReady.promise, 'us'),
       resolveRottenTomatoes(wikidataReady.promise),
+      resolveFandango(wikidataReady.promise),
+      resolveMUBI(wikidataReady.promise, tmdbReady.promise),
       metaPipeline
     ]);
 
@@ -565,12 +571,17 @@ async function resolveTrailers(imdbId, type, env, ctx, fresh = false) {
     for (const [name, order] of Object.entries(overrides)) {
       if (r.provider.includes(name) && order !== null) return order;
     }
+    if (r.provider.includes('Apple TV') && r.locale === 'pt') return 10;
+    if (r.provider.includes('Apple TV')) return 11;
     const t = tier(r.width, r.height);
     if (t === 3) return 12;
     if (t === 2 && r.provider.includes('Rotten Tomatoes')) return 13;
     if (r.provider.includes('IMDb')) return 14;
+    if (r.provider.includes('MUBI')) return 15;
     return 16 + (3 - t);
   };
+
+  const hasPT = appleTvPTResult !== null;
 
   // [FIX] Se houver pelo menos um resultado HD (tier >= 1), remove os SD (tier 0)
   // da lista — evita que um trailer SD (ex.: IMDb sem stream em HD disponível)
@@ -584,7 +595,7 @@ async function resolveTrailers(imdbId, type, env, ctx, fresh = false) {
   };
 
   const seen = new Set();
-  const preFilter = [imdbResult, rtResult]
+  const preFilter = [imdbResult, appleTvPTResult, hasPT ? null : appleTvUSResult, rtResult, fandangoResult, mubiResult]
     .filter(r => r !== null)
     .filter(r => !isExcluded(r));
 
